@@ -2,7 +2,7 @@
 // Author: Grzegorz Rajtar
 // e-mail: mcgregor@blackmesaeast.com.pl
 // (c) 2026
-// Modified: 2026-10-20
+// Modified: 2026-11-25
 //------------------------------------------------------------------------------------------------------------------
 #include "radio_pulses.h"
 #include "radio_buffer.h"
@@ -85,8 +85,14 @@ int radio_pulses_capture(int startOffset, int minPulseUs, int maxSpaceUs)
     uint64_t grabStart = time_us_64();
     uint64_t s = time_us_64();
     // wait for the signal to appear (line goes HIGH), bounded by maxSpaceUs
+    // Key-press abort only when called from core0 ('pulses grab'). On core1
+    // (monitor capture) STDIN must not be touched: SerialUSB::available() runs
+    // the TinyUSB task, which is serviced by core0, and calling it from core1
+    // can wedge core1 / the USB stack. The monitor ends a capture with
+    // 'monitor stop' instead.
+    const bool keyAbort = (get_core_num() == 0);
     while (digitalRead(gdo0) == LOW && time_us_64() - s < (uint64_t)maxSpaceUs)
-        if (STDIN.available()) { STDIN.read(); radio_pulses_cnt = startOffset; return 0; }
+        if (keyAbort && STDIN.available()) { STDIN.read(); radio_pulses_cnt = startOffset; return 0; }
 
     if (time_us_64() - s < (uint64_t)maxSpaceUs)
     {

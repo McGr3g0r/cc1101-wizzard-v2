@@ -2,7 +2,7 @@
 // Author: Grzegorz Rajtar
 // e-mail: mcgregor@blackmesaeast.com.pl
 // (c) 2026
-// Modified: 2026-10-16
+// Modified: 2026-11-25
 //------------------------------------------------------------------------------------------------------------------
 #include "CmdHandler.h"
 #include "settings.h"
@@ -16,7 +16,8 @@ void CmdHandler::registerHandler(cmd_handler_t* root, cmd_handler_t* sub_cmd)
 
 
 
-   for (idx = 0; idx < maxSize; idx++)
+   // only the registered entries: the slots past handlersCnt are NULL
+   for (idx = 0; idx < handlersCnt; idx++)
    {
       if (handlers[idx]->cmd == root->cmd)
           break;

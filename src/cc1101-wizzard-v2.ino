@@ -2,7 +2,7 @@
 // Author: Grzegorz Rajtar
 // e-mail: mcgregor@blackmesaeast.com.pl
 // (c) 2026
-// Modified: 2026-10-16
+// Modified: 2026-11-25
 //------------------------------------------------------------------------------------------------------------------
 #include "cc1101.h"
 #include "platform.h"
@@ -32,6 +32,7 @@ void help_cmd_init(void);
 void info_cmd_init(void);
 void monitor_cmd_init(void);
 void monitor_poll(void);
+void radio_sweep_poll(void);
 void monitor_core1_task(void);
 void env_cmd_init(void);
 void radio_iface_init(void);
@@ -175,10 +176,14 @@ void loop() {
 
   // non-blocking background RX monitor; runs concurrently with the CLI
   monitor_poll();
+  radio_sweep_poll();
 }
 //------------------------------------------------------------------------------------------------------------------
 // Second core: runs the OOK pulse capture so its tight GDO0 busy-wait never
 // blocks core0's USB/CLI. arduino-pico runs setup1()/loop1() on core1.
+// Give core1 its own 8 KB stack (arduino-pico option) instead of the small
+// default one, so the capture path can never run into core0's memory.
+bool core1_separate_stack = true;
 void setup1() {}
 void loop1()
 {

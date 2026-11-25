@@ -2,7 +2,7 @@
 // Author: Grzegorz Rajtar
 // e-mail: mcgregor@blackmesaeast.com.pl
 // (c) 2026
-// Modified: 2026-10-20
+// Modified: 2026-11-24
 //------------------------------------------------------------------------------------------------------------------
 // RadioDev wrapper - RadioLib backend.
 //
@@ -42,7 +42,7 @@ void RadioDev::default_init(void)
    setDataWhitening(0);
    setPacketFormat(0);
    setPacketLengthMode(1);
-   setPacketLength(0);
+   setPacketLength(255);      // variable length: accept up to 255 bytes (0 would discard every packet)
    setCrcEnable(0);
    setCrcAf(0);
    setDCFilterOff(0);
@@ -53,7 +53,6 @@ void RadioDev::default_init(void)
    setAppendStatus(0);
    rxen = 0;
    txen = 0;
-   lastCrc = 0;
 }
 //------------------------------------------------------------------------------------------------------------------
 bool RadioDev::check(void) { return rl_present(); }
@@ -167,8 +166,11 @@ void RadioDev::setRX(void)
 {
    this->rxen = true;
    this->txen = false;
-   if (ccmode == 0 || pktfmt == 3) rl_set_rx_direct();   // OOK / async raw on GDO0
-   else                            rl_set_rx_packet();   // normal packet RX
+   if (ccmode == 0 || pktfmt == 3) { rl_set_rx_direct(); return; }   // OOK / async raw on GDO0
+   // packet mode: restore the framing, then arm the hardware packet engine;
+   // framings it does not handle (infinite length, sync serial) get a plain RX
+   applyPacketFraming();
+   if (rl_pkt_rx_start() != RL_PKT_OK) rl_set_rx_plain();
 }
 int RadioDev::getRX(void) { return rxen; }
 //------------------------------------------------------------------------------------------------------------------
@@ -177,7 +179,7 @@ void RadioDev::setTX(void)
    this->txen = true;
    this->rxen = false;
    if (ccmode == 0 || pktfmt == 3) rl_set_tx_direct();   // async raw, MCU drives GDO0
-   // packet-mode TX is performed by sendData()
+   // packet-mode TX is performed by pktSend() / sendData()
 }
 int RadioDev::getTX(void) { return txen; }
 //------------------------------------------------------------------------------------------------------------------
@@ -214,17 +216,48 @@ void RadioDev::setIdle(void)
    rl_idle();
 }
 //------------------------------------------------------------------------------------------------------------------
-bool RadioDev::rxAvailable(void) { return rl_rx_available(); }
-//------------------------------------------------------------------------------------------------------------------
-int RadioDev::receive(uint8_t* buf)
+void RadioDev::applyPacketFraming(void)
 {
-   int crc = 0;
-   int n = rl_receive(buf, 64, &crc);
-   lastCrc = crc;
-   return n;
+   rl_set_pktformat(pktfmt);
+   rl_set_pktlenmode(pktlmode);
+   rl_set_pktlen(pktlen);
+   rl_set_crc(crcen != 0);
+   rl_set_whitening(dataw != 0);
+   rl_set_crc_autoflush(crcaf != 0);
+   rl_set_append_status(asen != 0);
+   rl_set_addr_chk(achk);
+   rl_set_addr(addr);
+   rl_set_pqt(pqt);
+   rl_set_syncword((uint8_t)swordHi, (uint8_t)swordLo);
+   rl_set_sync_mode(smode);
+   rl_set_manchester(manchen != 0);
+   rl_set_fec(fecen != 0);
+   rl_set_num_preamble(prelen);
 }
 //------------------------------------------------------------------------------------------------------------------
-bool RadioDev::crcOk(void) { return lastCrc != 0; }
+int RadioDev::pktSend(const uint8_t* data, int len, int addr)
+{
+   setCCMode(1);
+   setPacketFormat(0);
+   applyPacketFraming();
+   armOokTx();                       // no-op unless OOK: two-level PATABLE {0x00, power}
+   this->rxen = false;
+   this->txen = false;
+   return rl_pkt_tx(data, len, (uint8_t)((addr < 0) ? this->addr : addr));
+}
+//------------------------------------------------------------------------------------------------------------------
+int RadioDev::pktRxStart(void)
+{
+   setCCMode(1);
+   setPacketFormat(0);
+   applyPacketFraming();
+   int rc = rl_pkt_rx_start();
+   this->rxen = (rc == RL_PKT_OK);
+   this->txen = false;
+   return rc;
+}
+//------------------------------------------------------------------------------------------------------------------
+int RadioDev::pktRxPoll(rl_pkt_t* out) { return rl_pkt_rx_poll(out); }
 //------------------------------------------------------------------------------------------------------------------
 int RadioDev::version(void) { return rl_version(); }
 int RadioDev::partnum(void) { return rl_partnum(); }

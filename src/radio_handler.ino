@@ -2,7 +2,7 @@
 // Author: Grzegorz Rajtar
 // e-mail: mcgregor@blackmesaeast.com.pl
 // (c) 2026
-// Modified: 2026-10-18
+// Modified: 2026-11-25
 //------------------------------------------------------------------------------------------------------------------
 // radio command (v2)
 //
@@ -19,8 +19,10 @@
 //   radio <iface> set syncword <high> <low>
 //   radio <iface> set pa <-30..12 dBm>
 //   radio <iface> rx | tx | idle | reset | rssi
-//   radio <iface> scan <startKHz> <stopKHz>
-//   radio <iface> send <hexstring>
+//   radio <iface> scan <startKHz> <stopKHz> [stepKHz] [thresholdDbm]
+//   radio <iface> sweep start|stop|status - swept spectrum (waterfall), see radio_sweep.ino
+//   radio <iface> send <hexstring>    (= 'pkt send')
+//   radio <iface> pkt ...             - hardware packet engine, see radio_packet.ino
 //   radio <iface> jam <ms>             (0 = until ctrl-c)
 //   radio <iface> pulses count|flush|show|grab <off> <minUs> <maxUs>|play <off> <n> [repeat] [gapUs]|add <v>...
 //------------------------------------------------------------------------------------------------------------------
@@ -32,10 +34,13 @@
 #include "rprofile.h"
 #include "radio_pulses.h"
 #include "radio_raw.h"
+#include "radio_packet.h"
+#include "radio_sweep.h"
 #include "radio_buffer.h"
 #include "rl_cc1101.h"
 #include "utils.h"
 //------------------------------------------------------------------------------------------------------------------
+int monitor_iface_mode(radio_iface_t* ifc);   // Monitor.ino
 CmdHandler* getRootCommandHandler(void);
 bool monitor_active(void);   // defined in Monitor.ino
 extern int RXLED;
@@ -77,8 +82,10 @@ static void radio_usage(void)
    STDOUT.println("- <iface> set mod <2fsk|gfsk|ook|4fsk|msk|0..4>");
    STDOUT.println("- <iface> set syncword <high> <low>");
    STDOUT.println("- <iface> rx | tx | idle | reset | rssi | regs");
-   STDOUT.println("- <iface> scan <startKHz> <stopKHz>");
-   STDOUT.println("- <iface> send <hex> | jam <ms>");
+   STDOUT.println("- <iface> scan <startKHz> <stopKHz> [stepKHz] [thresholdDbm] : peak finder (any key stops)");
+   STDOUT.println("- <iface> sweep start <startHz> <stopHz> <stepHz> [rxbwHz] [lines] [dwellUs] [json|hex] | stop | status : spectrum lines for a waterfall");
+   STDOUT.println("- <iface> pkt [help|cfg|send|sendto|add|clear|show|sendbuf|recv] : packets via the CC1101 packet handler");
+   STDOUT.println("- <iface> send <hex> (= pkt send) | jam <ms>");
    STDOUT.println("- <iface> pulses count|flush|show|grab <off> <minUs> <maxUs>|play <off> <n> [repeat] [gapUs]|add <v>...");
    STDOUT.println("params:");
    int n = 0;
@@ -154,7 +161,7 @@ static CmdStatus_e radio_set(RadioDev* r, const char* name, int nval, char** val
       long hi = strtol(vals[0], 0, 0);
       long lo = strtol(vals[1], 0, 0);
       if (hi < 0 || hi > 255 || lo < 0 || lo > 255) { h->setHint("syncword bytes 0..255"); return WRONG_PARAMS; }
-      r->setSyncWord((int)hi, (int)lo);
+      r->setSyncWord((int)lo, (int)hi);   // RadioDev::setSyncWord(low, high)
       return (r->getSyncWordHigh() == hi && r->getSyncWordLow() == lo) ? OK : CC_ERROR;
    }
    if (!strcmp(name, "pa"))
@@ -210,53 +217,92 @@ static void radio_regs(RadioDev* r)
    STDOUT.print(" PATABLE[1]=0x"); if (pa[1] < 0x10) STDOUT.print("0"); STDOUT.println(pa[1], HEX);
 }
 //------------------------------------------------------------------------------------------------------------------
-static CmdStatus_e radio_scan(RadioDev* r, int nval, char** vals, CmdHandler* h)
+// scan <startKHz> <stopKHz> [stepKHz] [thresholdDbm]
+// Blocking peak finder (any key stops it): repeatedly sweeps the range and
+// reports a frequency once it is the strongest point above the threshold in
+// two consecutive passes. Each point is tuned properly (IDLE -> frequency +
+// trims -> synthesizer calibration -> RX) and RSSI is read only after the
+// RX filter has settled; frequency and RX bandwidth are restored afterwards.
+// For a full spectrum (waterfall) use 'sweep'.
+static int radio_scan_measure(uint32_t hz)
 {
-   if (nval < 2) { h->setHint("scan <startKHz> <stopKHz>"); return NOT_ENOUGH_PARAMS; }
-   int fstart = atoi(vals[0]);
-   int fstop  = atoi(vals[1]);
+   rl_sweep_pt_t p;
+   rl_sweep_prepare(&p, hz);
+   rl_sweep_cal_start(&p);
+   uint32_t t = micros();
+   while (!rl_sweep_cal_poll(&p) && (uint32_t)(micros() - t) < 5000) { }
+   rl_sweep_tune(&p);
+   delayMicroseconds(450);   // RX settling + RSSI filter time at 58 kHz RX bandwidth
+   uint8_t raw = rl_sweep_rssi_raw();
+   int rs = (raw >= 128) ? ((int)raw - 256) : (int)raw;
+   return rs / 2 - 74;
+}
+//------------------------------------------------------------------------------------------------------------------
+static CmdStatus_e radio_scan(radio_iface_t* ifc, int nval, char** vals, CmdHandler* h)
+{
+   if (nval < 2) { h->setHint("scan <startKHz> <stopKHz> [stepKHz] [thresholdDbm]"); return NOT_ENOUGH_PARAMS; }
+   long fstart = atol(vals[0]);
+   long fstop  = atol(vals[1]);
+   long step   = (nval >= 3) ? atol(vals[2]) : 10;
+   int  thr    = (nval >= 4) ? atoi(vals[3]) : -75;
    if (fstart <= 0 || fstop <= fstart) { h->setHint("scan: 0 < start < stop (KHz)"); return WRONG_PARAMS; }
+   if (step < 1 || step > 1000)        { h->setHint("scan: stepKHz 1..1000"); return WRONG_PARAMS; }
+   if (thr < -120 || thr > 0)          { h->setHint("scan: thresholdDbm -120..0"); return WRONG_PARAMS; }
+   int band = rl_sweep_band((uint32_t)fstart * 1000UL);
+   if (band == 0 || rl_sweep_band((uint32_t)fstop * 1000UL) != band) { h->setHint("scan: start and stop must be in one band: 300-348, 387-464 or 779-928 MHz"); return WRONG_PARAMS; }
+   if (monitor_iface_mode(ifc) != 0) { h->setHint("the monitor is using this interface, 'monitor stop' first"); return WRONG_PARAMS; }
 
-   int mrssi, mfreq = 0, rssi;
-   int freq = fstart;
-   long cfreq = fstart;
+   RadioDev* r = ifc->radio;
+   int savedFreq = r->getFreq();
+   int savedBw   = r->getRxBw();
+   r->setIdle();
+   r->setRxBw(58035);
+   rl_sweep_begin();
 
-   r->setRxBw(58000);
-   r->setRX();
-   mrssi = -100;
    STDOUT.println("scanning... (press any key to stop)");
-
+   int  mrssi = -200, rssi;
+   long mfreq = 0, cfreq = 0;
+   long freq  = fstart;
    while (!STDIN.available())
    {
-      r->setFreq(freq);
-      rssi = r->getRSSI();
-      if (rssi > -75 && rssi > mrssi) { mrssi = rssi; mfreq = freq; }
-      freq += 10;
+      rssi = radio_scan_measure((uint32_t)freq * 1000UL);
+      if (rssi > thr && rssi > mrssi) { mrssi = rssi; mfreq = freq; }
+      freq += step;
       if (freq > fstop)
       {
          freq = fstart;
-         if (mrssi > -75)
+         if (mrssi > thr)
          {
             if (mfreq == cfreq)
             {
                STDOUT.print("\r\nSignal found at Freq: "); STDOUT.print(mfreq);
                STDOUT.print(" KHz  Rssi: "); STDOUT.println(mrssi);
-               mrssi = -100; cfreq = 0; mfreq = 0;
+               cfreq = 0;
             }
-            else { cfreq = mfreq; freq = mfreq - 10; mfreq = 0; mrssi = -100; }
+            else cfreq = mfreq;
          }
+         else cfreq = 0;
+         mrssi = -200; mfreq = 0;
       }
    }
+   while (STDIN.available()) STDIN.read();   // consume the key that stopped the scan
+
+   rl_sweep_end();
+   r->setRxBw(savedBw);
+   r->setFreq(savedFreq);
+   r->setIdle();
    return OK;
 }
 //------------------------------------------------------------------------------------------------------------------
-static CmdStatus_e radio_send(RadioDev* r, int nval, char** vals, CmdHandler* h)
+// 'send <hex>' is kept as an alias of 'pkt send <hex>': it now goes through
+// the hardware packet engine (correct framing for fixed/variable length and
+// address byte, payloads up to 255 bytes) instead of RadioLib's transmit().
+static CmdStatus_e radio_send(radio_iface_t* ifc, int nval, char** vals, CmdHandler* h)
 {
-   if (nval < 1 || !isHex(vals[0])) { h->setHint("send <hexstring>"); return WRONG_PARAMS; }
-   radio_raw_init();
-   radio_raw_add_hex(vals[0]);
-   radio_raw_send(0, radio_raw_get_data_len());
-   return OK;
+   if (nval < 1) { h->setHint("send <hexstring>"); return NOT_ENOUGH_PARAMS; }
+   char* sub[4] = { (char*)"send", vals[0], nval > 1 ? vals[1] : 0, nval > 2 ? vals[2] : 0 };
+   int n = 2 + (nval > 1 ? 1 : 0) + (nval > 2 ? 1 : 0);
+   return radio_pkt_cmd(ifc, n, sub, h);
 }
 //------------------------------------------------------------------------------------------------------------------
 static CmdStatus_e radio_jam(RadioDev* r, int nval, char** vals, CmdHandler* h)
@@ -428,6 +474,16 @@ static CmdStatus_e radio_dispatch(radio_iface_t* ifc, int nsub, char** sub, CmdH
    const char* cmd = sub[0];
    RadioDev* r = ifc->radio;
 
+   // A running sweep owns the chip (calibration table, FS_AUTOCAL off): only
+   // read-only commands and 'sweep' itself are allowed until 'sweep stop'.
+   if (radio_sweep_active() && radio_sweep_iface() == ifc &&
+       strcmp(cmd, "sweep") && strcmp(cmd, "help") && strcmp(cmd, "info") &&
+       strcmp(cmd, "get") && strncmp(cmd, "get_", 4))
+   {
+      h->setHint("a sweep is running on this interface, 'radio <iface> sweep stop' first");
+      return WRONG_PARAMS;
+   }
+
    if (!strcmp(cmd, "help"))  { radio_usage(); return OK; }
    if (!strcmp(cmd, "info"))  { radio_info(ifc); return OK; }
    if (!strcmp(cmd, "reset")) { r->init(); return OK; }
@@ -469,8 +525,10 @@ static CmdStatus_e radio_dispatch(radio_iface_t* ifc, int nsub, char** sub, CmdH
    if (!strncmp(cmd, "get_", 4))
       return radio_get(r, cmd + 4, h);
 
-   if (!strcmp(cmd, "scan"))   return radio_scan(r, nsub - 1, &sub[1], h);
-   if (!strcmp(cmd, "send"))   return radio_send(r, nsub - 1, &sub[1], h);
+   if (!strcmp(cmd, "scan"))   return radio_scan(ifc, nsub - 1, &sub[1], h);
+   if (!strcmp(cmd, "sweep"))  return radio_sweep_cmd(ifc, nsub - 1, &sub[1], h);
+   if (!strcmp(cmd, "send"))   return radio_send(ifc, nsub - 1, &sub[1], h);
+   if (!strcmp(cmd, "pkt"))    return radio_pkt_cmd(ifc, nsub - 1, &sub[1], h);
    if (!strcmp(cmd, "jam"))    return radio_jam(r, nsub - 1, &sub[1], h);
    if (!strcmp(cmd, "pulses")) return radio_pulses_cmd(nsub - 1, &sub[1], h);
 

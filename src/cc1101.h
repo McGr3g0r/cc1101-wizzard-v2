@@ -2,10 +2,12 @@
 // Author: Grzegorz Rajtar
 // e-mail: mcgregor@blackmesaeast.com.pl
 // (c) 2026
-// Modified: 2026-10-20
+// Modified: 2026-11-24
 //------------------------------------------------------------------------------------------------------------------
 #ifndef __CC1101_H__
 #define __CC1101_H__
+//------------------------------------------------------------------------------------------------------------------
+#include "rl_cc1101.h"   // rl_pkt_t (plain C types only, no RadioLib)
 //------------------------------------------------------------------------------------------------------------------
 class RadioDev {
     public:
@@ -117,11 +119,22 @@ class RadioDev {
         // path. Returns 0 on success.
         int sendRawBits(uint8_t* data, int nbytes);
 
-        // v2: packet-mode receive (FSK/GFSK/MSK/4-FSK and OOK in packet mode)
         void setIdle(void);                 // put transceiver in IDLE state
-        bool rxAvailable(void);             // true when a packet is waiting (GDO0 flag)
-        int  receive(uint8_t* buf);         // read packet from RX FIFO, returns length
-        bool crcOk(void);                   // CRC status of last received packet
+
+        // Hardware packet engine (CC1101 packet handler + FIFOs), any modulation.
+        // Re-writes every framing register from the shadow values: the direct
+        // (GDO0) modes and the raw-bits FIFO path change PKTCTRL0/MDMCFG2
+        // behind the shadow copies, so packet operations restore them first.
+        void applyPacketFraming(void);
+        // Switch to packet mode (ccmode 1, pktfmt 0), restore the framing and
+        // transmit 'len' payload bytes; the chip adds preamble, sync word,
+        // length/address bytes and CRC. addr < 0 uses the configured 'addr'.
+        // Blocking; leaves the radio idle. Returns RL_PKT_OK or RL_PKT_ERR_*.
+        int  pktSend(const uint8_t* data, int len, int addr);
+        // Switch to packet mode and arm packet RX. RL_PKT_OK or RL_PKT_ERR_*.
+        int  pktRxStart(void);
+        // Non-blocking FIFO drain, returns RL_PKT_RX_* (see rl_cc1101.h).
+        int  pktRxPoll(rl_pkt_t* out);
 
         int  version(void);                 // CC1101 VERSION status register (chip id)
         int  partnum(void);                 // CC1101 PARTNUM status register
@@ -167,7 +180,6 @@ class RadioDev {
         int asen;
         int rxen;
         int txen;
-        int lastCrc;
 };
 //------------------------------------------------------------------------------------------------------------------
 #endif// __CC1101_H__

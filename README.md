@@ -8,11 +8,14 @@ stored/startup scripts, monitor incoming frames non-blocking, and transmit raw
 packets or OOK pulse trains.
 
 The boot banner reports the firmware version, build number and build timestamp
-(e.g. `CC1101 Wizard tool v2.1 build 33 (built Oct 21 2026 11:35:12) ...`); the
+(e.g. `CC1101 Wizard tool v2.1 build 38 (built Oct 21 2026 11:35:12) ...`); the
 same identity is available machine-readable via `info`.
 
 The firmware does **not** interpret protocols. The monitor emits only the raw
-captured data (hex or JSON); decoding/encoding is the host's job.
+captured data (hex or JSON); decoding/encoding is the host's job. For signals
+that use the CC1101's own packet format, the chip's **hardware packet handler**
+(preamble, sync word, length byte, address filter, CRC-16, FIFOs) can be used
+directly via `radio <iface> pkt ...` and the packet-mode monitor.
 
 ## Radio driver layer
 
@@ -102,14 +105,177 @@ radio <iface> set mod <2fsk|gfsk|ook|4fsk|msk|0..4>
 radio <iface> set syncword <high> <low>
 radio <iface> set pa <-30..12 dBm>
 radio <iface> rx | tx | idle | reset | rssi
-radio <iface> scan <startKHz> <stopKHz>
-radio <iface> send <hexstring>
+radio <iface> scan <startKHz> <stopKHz> [stepKHz] [thresholdDbm]
+radio <iface> sweep start|stop|status  (see "sweep" below)
+radio <iface> send <hexstring>     (alias of 'pkt send')
+radio <iface> pkt ...              (see "pkt" below)
 radio <iface> jam <ms>             (0 = until ctrl-c)
 radio <iface> pulses ...           (see "pulses" below)
 ```
 
 Only `r0` exists for now (one CC1101 on SPI0). Frequencies are in Hz for
 `set_freq` / `set freq` (e.g. `433920000`).
+
+### pkt (hardware packet engine)
+
+Packets through the CC1101's own packet handler. Only the **payload** is given
+or returned; the chip builds and checks the rest of the frame:
+
+```
+[preamble][sync word][length][address][payload ...][CRC-16]
+```
+
+```
+radio <iface> pkt [cfg] [json]                          show the framing in effect
+radio <iface> pkt send <hex> [repeat] [gapMs]           transmit a payload
+radio <iface> pkt sendto <addr> <hex> [repeat] [gapMs]  same, explicit address byte
+radio <iface> pkt add <hex>                             append to the TX buffer
+radio <iface> pkt clear | show                          clear / print the TX buffer
+radio <iface> pkt sendbuf [repeat] [gapMs]              transmit the TX buffer
+radio <iface> pkt recv [timeoutMs] [json|hex]           wait for one packet
+radio <iface> pkt help
+```
+
+The frame is configured with the normal radio parameters (`radio <iface> set ...`):
+
+| Part        | Parameters | Notes |
+|-------------|------------|-------|
+| preamble    | `preamble` (index 0..7 = 2,3,4,6,8,12,16,24 bytes), `pqt` | `pqt` = RX preamble quality threshold |
+| sync word   | `syncword <high> <low>`, `syncmode` | 0 none, 1 15/16, 2 16/16, 3 30/32 bits; +4 = also require carrier sense |
+| length      | `pktlenmode`, `pktlen` | 1 = variable: length byte sent, `pktlen` = RX max (longer packets are dropped by the chip); 0 = fixed: no length byte, frame is exactly `pktlen` bytes; 2 (infinite) is not usable for packets |
+| address     | `addrchk`, `addr` | `addrchk` > 0: address byte sent; RX accepts only `addr` (2: also 0x00, 3: also 0x00 and 0xFF). `pkt send` uses `addr`, `pkt sendto` overrides it |
+| CRC-16      | `crc`, `crcaf` | `crcaf` = drop bad-CRC packets in the chip (only for payloads that fit the 64-byte FIFO, <= 61 bytes) |
+| coding      | `whitening`, `manchester`, `fec` | |
+| RX status   | `appendstatus` | 1 = exact per-packet RSSI/LQI/CRC from the chip (recommended); 0 = status registers read right after the packet |
+
+Length rules: payloads are 1..255 bytes. In **variable** mode the length byte
+counts the address byte too (so with `addrchk` the payload is at most 254). In
+**fixed** mode payload + address byte must equal `pktlen` exactly.
+
+A CLI line is at most 255 characters (~120 payload bytes in hex), so longer
+payloads are loaded with several `pkt add` lines and sent with `pkt sendbuf`:
+
+```
+radio r0 pkt clear
+radio r0 pkt add 000102030405...      # up to ~120 bytes per line
+radio r0 pkt add 7879...
+radio r0 pkt sendbuf
+```
+
+Example - 2-FSK, 16/16 sync, variable length, CRC, appended status:
+
+```
+radio r0 set mod 2fsk
+radio r0 set syncmode 2
+radio r0 set syncword 211 145
+radio r0 set pktlenmode 1
+radio r0 set pktlen 255
+radio r0 set crc 1
+radio r0 set appendstatus 1
+radio r0 pkt                          # check the framing
+radio r0 pkt send 48656C6C6F          # "Hello"
+radio r0 pkt recv 10000               # wait up to 10 s for one packet
+```
+
+`pkt recv` output (JSON, default) - the same line format as the packet-mode
+monitor:
+
+```
+{ "iface":"r0", "ts":123456, "mod":"2fsk", "rssi":-61, "lqi":12, "crc":true, "crcen":true, "len":5, "hex":"48656C6C6F" }
+```
+
+`crc` is the chip's CRC_OK flag (only meaningful when `crcen` is true); `addr`
+is added when address check is on. `hex` text format:
+`r0 ts=123456 2fsk rssi=-61 lqi=12 crc=1 crcen=1 len=5 [addr=N] 48656C6C6F`.
+On timeout `pkt recv` prints `pkt recv: timeout` and fails; ctrl-c aborts.
+
+Behaviour:
+- Every `pkt` operation first switches to packet mode (`ccmode` 1, `pktfmt` 0)
+  and re-writes all framing registers from the stored parameters, because the
+  direct (GDO0) modes used by OOK capture/replay change them.
+- TX and RX refill/drain the 64-byte FIFO while the packet is on air, so the
+  full 255-byte length is usable. RX is polled over SPI (no GDO line is used;
+  GDO0 is tri-stated while the packet engine owns the chip).
+- `pkt send` / `pkt recv` are blocking; after them the radio is idle. While a
+  packet-mode monitor runs on the same interface, `pkt send` transmits and then
+  re-arms the monitor; with a direct-mode monitor, stop it first. `pkt recv` is
+  refused while any monitor uses the interface.
+- Works with every modulation, including OOK (FREND0/PATABLE are armed for
+  two-level OOK before TX).
+
+### sweep (spectrum / waterfall source)
+
+The CC1101 has no IQ output, so this is a **swept-tuned spectrum analyzer**:
+the radio hops across a span and reads RSSI at every point. One pass = one
+output line = one waterfall row. The firmware only measures; drawing,
+colouring, averaging and peak-hold are done by the host.
+
+```
+radio <iface> sweep start <startHz> <stopHz> <stepHz> [rxbwHz] [lines] [dwellUs] [json|hex]
+radio <iface> sweep stop
+radio <iface> sweep status
+```
+
+- `startHz`..`stopHz` must lie in one band (300-348, 387-464 or 779-928 MHz);
+  at most 512 points (`(stop - start) / step + 1`).
+- `rxbwHz` - RX filter = resolution bandwidth. 0/omitted = auto: the narrowest
+  filter >= `stepHz`, so neighbouring points overlap and nothing falls between
+  them. Snapped to the CC1101 values 58035..812500 Hz.
+- `lines` - number of lines, 0/omitted = until `sweep stop`.
+- `dwellUs` - wait after entering RX before RSSI is read. 0/omitted = auto
+  (90 us RX settling + 20/rbw s for the RSSI filter: 434 us at 58 kHz, 114 us
+  at 812 kHz). Raise it if lines look smeared.
+- The command returns at once; lines are streamed while the CLI stays live.
+
+Output (JSON default, `hex` for a plain line):
+
+```
+{ "sweep":"r0", "ts":1260, "f0":433000000, "df":25000, "n":81, "rbw":58035, "rssi":"4242...C4C4..." }
+sweep r0 ts=1260 f0=433000000 df=25000 n=81 rbw=58035 4242...
+```
+
+`rssi` holds 2 hex digits per point; point `i` is at `f0 + i*df` and
+
+```
+dBm = value / 2 - 138        (0.5 dB steps, -138 .. -10.5 dBm)
+```
+
+(`value` = CC1101 RSSI register XOR 0x80, i.e. the datasheet conversion with
+RSSI_offset 74, shifted to an unsigned byte.)
+
+How it works: before the first line (and every 60 s after, for temperature
+drift) the synthesizer is calibrated once per point and the result (FSCAL3..1)
+stored. A hop is then IDLE -> write frequency + stored calibration -> RX with
+automatic calibration off, ~75 us instead of ~800 us. The per-frequency
+FSCTRL0/TEST0 trim normally applied by `set freq` is applied per point too.
+Everything runs as a non-blocking state machine in `loop()`.
+
+Speed (simulated timing, real hardware will be somewhat slower): 81 points at
+58 kHz rbw ~ 26 lines/s; 11 points at 812 kHz rbw ~ 600 lines/s. Line time is
+roughly `points x (dwell + ~40 us)`.
+
+Limits: one frequency is observed at a time, so short bursts (e.g. a 20 ms
+OOK remote) show up only in the few points swept while they were on air, or
+not at all; continuous and repeating signals show up well. There is no
+demodulation or phase - the picture shows where and how strong, not what.
+
+While a sweep runs, commands that would reconfigure the radio (`set`, `rx`,
+`pkt`, `pulses`, `scan`, ...) and `monitor start` on that interface are
+refused; `info` / `get` still work. `sweep stop` (or the `lines` count
+running out) restores the previous frequency, RX bandwidth and MCSM0.
+
+### scan (peak finder)
+
+```
+radio <iface> scan <startKHz> <stopKHz> [stepKHz] [thresholdDbm]
+```
+
+Blocking; any key stops it. Repeatedly sweeps the range (default 10 kHz step,
+58 kHz RX filter) and prints `Signal found at Freq: <kHz> KHz  Rssi: <dBm>`
+when the same frequency is the strongest point above the threshold (default
+-75 dBm) in two consecutive passes. Each point is tuned with a synthesizer
+calibration and RSSI is read only after the RX filter has settled; frequency
+and RX bandwidth are restored afterwards. For a full spectrum use `sweep`.
 
 ### pulses (OOK raw timing)
 
@@ -193,7 +359,7 @@ script add init profile apply ook433 r0
 ### monitor (non-blocking RX)
 
 ```
-monitor start <iface> <profile> [json|hex] [minUs] [maxGapUs] [rssiGate]
+monitor start <iface> <profile> [json|hex] [minUs] [maxGapUs] [rssiGate] [direct|pkt]
 monitor stop
 monitor status
 ```
@@ -202,10 +368,27 @@ monitor status
 bandwidth, data rate, etc.) and then listens. The CLI stays live while the
 monitor runs, so `monitor stop` and other commands work during monitoring.
 
-- **Packet modes (2-FSK/GFSK/4-FSK/MSK)**: RadioLib `startReceive()` plus a
-  "packet received" interrupt flag; the monitor reads the RX FIFO and prints
-  each frame.
-- **OOK**: the radio is put into asynchronous direct RX (raw demodulated data on
+- **Packet mode** (default for 2-FSK/GFSK/4-FSK/MSK; for OOK add `pkt` as the
+  last argument): the hardware packet engine (see "pkt" above) drains the RX
+  FIFO while each packet arrives and prints one line per packet, same format
+  as `pkt recv`. `monitor status` also reports `overflows` (RX FIFO overflowed
+  because the MCU drained too slowly) and `dropped` (packets the chip
+  discarded - address/length filter, CRC auto-flush - or that stalled).
+- `monitor status` in direct mode also shows the effective `gate`, `minUs`,
+  `maxGapUs` and diagnostics: `triggers` (captures requested by the RSSI
+  gate), `empty` (captures that saw no pulse on GDO0), `rssi_max` /
+  `rssi_last` (what the gate read). `triggers=0` with a weak `rssi_max` means
+  the signal never passed the gate; `empty` close to `triggers` means GDO0
+  carried no data. `core1_loops` / `cap_started` / `cap_finished` show that
+  core1 is alive and that every capture it begins also returns.
+- The capture on core1 never touches the USB serial (key-abort only applies
+  to `pulses grab` on core0), and core1 runs on its own 8 KB stack
+  (`core1_separate_stack`).
+- **Direct mode** (default for OOK; for the other modulations add `direct`):
+  every entry into direct RX/TX forces sync word detection off (SYNC_MODE 0),
+  PQT 0 and CRC off - RadioLib only does this the first time (cached flag),
+  and the packet paths restore the configured framing in between. The
+  radio is put into asynchronous direct RX (raw demodulated data on
   **GDO0**). The pulse capture is a tight GDO0 busy-wait that would starve
   core0's USB/CLI, so it runs on the **RP2040 second core** (`loop1` ->
   `monitor_core1_task`); core0 stays free for USB, CLI and SPI. A carrier-sense
@@ -220,19 +403,27 @@ After `monitor stop`, no further frames are printed.
 
 High-level RadioLib calls: `freq` -> setFrequency, `drate` -> setBitRate,
 `dev` -> setFrequencyDeviation, `rxbw` -> setRxBandwidth, `pa` -> setOutputPower,
-`syncword` -> setSyncWord, `mod` OOK -> setOOK. Everything else (`mod` FSK
-variants, `chan`, `chsp`, `whitening`, `manchester`, `fec`, `syncmode`,
+`mod` OOK -> setOOK. Everything else (`mod` FSK
+variants, `chan`, `chsp`, `syncword`, `whitening`, `manchester`, `fec`, `syncmode`,
 `pktfmt`, `pktlenmode`, `pktlen`, `crc`, `crcaf`, `dcfilteroff`, `preamble`,
 `pqt`, `appendstatus`, `addr`, `addrchk`) is written straight to the CC1101
 registers via RadioLib's public `SPIsetRegValue`, so the firmware keeps full
 control. Use `radio r0 info` for the current parameter list and values.
 
+`syncword` is written to SYNC1/SYNC0 directly: RadioLib's setSyncWord() would
+also force `syncmode` to 16/16 and refuse sync words containing a 0x00 byte.
+RSSI/LQI (`radio <iface> rssi`, `scan`, monitor carrier sense) are read live
+from the chip's status registers; RadioLib's getRSSI()/getLQI() return values
+cached from the last packet RadioLib itself received.
+
 ## RX / TX behaviour
 
-- `radio <iface> send <hex>` transmits a packet in packet mode (ccmode=1,
-  pktFormat=0) and then returns the radio to packet RX (`startReceive`), so it
-  is ready to receive a reply. Received frames are only printed while the
-  `monitor` is running.
+- `radio <iface> send <hex>` is an alias of `pkt send <hex>`: hardware packet
+  TX with the configured framing; the radio is idle afterwards. Received
+  packets are printed by `pkt recv` or while the `monitor` is running.
+- `radio <iface> rx` in packet mode arms the hardware packet engine (framing
+  restored first); framings it cannot handle (infinite length, synchronous
+  serial) get a plain RX strobe.
 - `pulses play` transmits in OOK async direct mode and then returns the radio to
   packet RX.
 
@@ -251,12 +442,14 @@ truncation or parser rejection. Buffers that join a whole line
 src/
   cc1101-wizzard-v2.ino   main sketch: setup/loop, core1 hook (loop1), command registration, init.scr at boot
   cc1101.{h,ino}          RadioDev radio wrapper (driver-agnostic public API)
-  rl_cc1101.{h,cpp}       RadioLib shim (the only RadioLib TU), flat rl_* API
+  rl_cc1101.{h,cpp}       RadioLib shim (the only RadioLib TU), flat rl_* API, hardware packet engine
   radio_handler.ino       'radio' command dispatcher
+  radio_packet.{h,ino}    'radio <iface> pkt' commands, packet output format
+  radio_sweep.{h,ino}     'radio <iface> sweep' swept spectrum (waterfall source)
   radio_params.{h,ino}    generic parameter table (name/range/get/set)
   radio_iface.{h,ino}     radio interface registry (r0)
   radio_pulses.{h,ino}    OOK pulse capture (core1) / replay / buffer
-  radio_raw.{h,ino}       raw packet TX helper
+  radio_raw.{h,ino}       raw byte buffer helper (legacy, no longer used by 'send')
   Monitor.ino             non-blocking RX monitor (packet + OOK/core1)
   rprofile.{h,ino}        LittleFS-backed named profiles + 'profile' command
   script_handler.ino      LittleFS .scr scripts + 'script' command, init.scr runner
@@ -271,7 +464,14 @@ src/
 Built with PlatformIO and tested on RP2040 hardware: chip detection, `info`,
 parameters, profiles, LittleFS scripts (incl. `init.scr` at boot), the
 non-blocking OOK monitor (live CLI, real frames captured on core1), and OOK
-pulse replay all work. Packet-mode (FSK) monitor and TX paths are implemented -
-exercise them against your own signals. If the
+pulse replay all work. The hardware packet engine (`pkt`, packet-mode monitor)
+was verified against a register-level CC1101 simulator (FIFO refill/drain up to
+255 bytes, fixed/variable length, address/length filtering, CRC auto-flush,
+FIFO overflow recovery) - exercise it against your own signals on hardware.
+The spectrum sweep and the reworked `scan` were verified by running the whole
+firmware against that simulator extended with synthesizer calibration and a
+frequency-dependent RSSI model (correct bin placement and levels, per-point
+calibration actually used, MCSM0/frequency/RX bandwidth restored, refused
+commands while sweeping); real-chip timing still needs a check on hardware. If the
 chip is not detected, `info text` shows `chip_version` (a genuine CC1101
 reports 20 / 0x14).

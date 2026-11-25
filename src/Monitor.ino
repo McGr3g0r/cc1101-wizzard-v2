@@ -2,11 +2,11 @@
 // Author: Grzegorz Rajtar
 // e-mail: mcgregor@blackmesaeast.com.pl
 // (c) 2026
-// Modified: 2026-10-17
+// Modified: 2026-11-25
 //------------------------------------------------------------------------------------------------------------------
 // monitor command (v2) - raw capture only
 //
-//   monitor start <iface> <profile> [json|hex] [minUs] [maxGapUs] [rssiGate] [direct]
+//   monitor start <iface> <profile> [json|hex] [minUs] [maxGapUs] [rssiGate] [direct|pkt]
 //   monitor stop
 //   monitor status
 //
@@ -18,9 +18,18 @@
 //
 // Capture method depends on the modulation set by the profile, and on the
 // 'direct' keyword:
-//   OOK (ASK)                    -> always direct/pulse capture (forced)
+//   OOK (ASK)                    -> direct/pulse capture by default
+//   OOK (ASK), +'pkt'            -> packet mode (chip's packet handler, see below)
 //   2-FSK/GFSK/4-FSK/MSK, +'direct' -> ALSO direct/pulse capture
 //   2-FSK/GFSK/4-FSK/MSK, no 'direct'-> packet mode (default for these)
+//
+// Packet mode uses the CC1101's own framing (preamble, sync word, length,
+// address, CRC - configured with the radio parameters, see 'radio r0 pkt cfg')
+// through the hardware packet engine in rl_cc1101.cpp, which drains the RX
+// FIFO while the packet arrives (payloads up to 255 bytes). One line per
+// packet, same format as 'radio <iface> pkt recv'. Packets the chip dropped
+// (address/length filter, CRC auto-flush) and RX FIFO overflows are counted
+// in 'monitor status'.
 //
 // Direct mode is not actually OOK-specific: CC1101's async serial RX mode
 // puts whatever the demodulator decided (envelope slicer for OOK, frequency
@@ -50,6 +59,8 @@
 #include "rprofile.h"
 #include "radio_pulses.h"
 #include "utils.h"
+#include "radio_packet.h"
+#include "radio_sweep.h"
 //------------------------------------------------------------------------------------------------------------------
 CmdStatus_e monitor_main(void* parent, int argc, char* argv[]);
 CmdStatus_e monitor_start_cmd(void* parent, int argc, char* argv[]);
@@ -97,6 +108,13 @@ static struct monitor_state_s
    int            maxGapUs;   // direct mode: gap ending a frame
    int            rssiGate;   // direct mode: capture only when RSSI >= this (dBm)
    uint32_t       count;      // frames/packets emitted
+   uint32_t       pktOverflow;// packet mode: RX FIFO overflows
+   uint32_t       pktDropped; // packet mode: packets dropped by the chip / incomplete
+   // direct-mode diagnostics (shown by 'monitor status')
+   uint32_t       triggers;   // capture requests issued by the RSSI gate
+   uint32_t       empty;      // captures that returned no pulse (n == 0)
+   int            rssiMax;    // highest RSSI the gate has seen (dBm)
+   int            rssiLast;   // last RSSI the gate read (dBm)
    char           profile[RPROFILE_NAME_MAXLEN + 1];
 } mon;
 //------------------------------------------------------------------------------------------------------------------
@@ -108,6 +126,9 @@ static volatile bool mon_cap_enabled = false;   // OOK monitor active
 static volatile bool mon_cap_request = false;   // core0 -> core1: capture a frame
 static volatile bool mon_cap_done    = false;   // core1 -> core0: frame ready
 static volatile int  mon_cap_count   = 0;       // result pulse count
+static volatile uint32_t mon_core1_loops  = 0;  // diagnostics: core1 heartbeat (loop1 iterations)
+static volatile uint32_t mon_cap_started  = 0;  // diagnostics: captures begun on core1
+static volatile uint32_t mon_cap_finished = 0;  // diagnostics: captures returned on core1
 static int           mon_cap_min     = 100;     // params (stable while running)
 static int           mon_cap_maxgap  = 15000;
 // RSSI at the moment capture was armed (core0-only; set then read within the
@@ -122,9 +143,12 @@ static int           mon_cap_rssi    = 0;
 // Runs on core1 (from loop1). Blocking capture here is fine - core0 is untouched.
 void monitor_core1_task(void)
 {
+   mon_core1_loops++;
    if (mon_cap_enabled && mon_cap_request && !mon_cap_done)
    {
+      mon_cap_started++;
       int n = radio_pulses_capture(0, mon_cap_min, mon_cap_maxgap);
+      mon_cap_finished++;
       mon_cap_count = n;
       asm volatile("" ::: "memory");   // publish buffer+count before the flag
       mon_cap_request = false;
@@ -136,7 +160,7 @@ cmd_handler_t monitor_handler = { &monitor_main, NULL, NULL, "monitor", "non-blo
 //------------------------------------------------------------------------------------------------------------------
 cmd_handler_t monitor_sub_cmd[] = {
    { &monitor_main,       &monitor_handler, NULL, "help",   "this help", 0, "", "monitor help" },
-   { &monitor_start_cmd,  &monitor_handler, NULL, "start",  "start <iface> <profile> [json|hex] [minUs] [maxGapUs] [rssiGate dBm] [direct]", 2, "tt", "monitor start r0 ook433 json" },
+   { &monitor_start_cmd,  &monitor_handler, NULL, "start",  "start <iface> <profile> [json|hex] [minUs] [maxGapUs] [rssiGate dBm] [direct|pkt]", 2, "tt", "monitor start r0 ook433 json" },
    { &monitor_stop_cmd,   &monitor_handler, NULL, "stop",   "stop monitoring", 0, "", "monitor stop" },
    { &monitor_status_cmd, &monitor_handler, NULL, "status", "show monitor state", 0, "", "monitor status" },
    { 0, 0, NULL, "", "", 0, "", "" }
@@ -168,6 +192,7 @@ CmdStatus_e monitor_start_cmd(void* parent, int argc, char* argv[])
 
    radio_iface_t* ifc = radio_iface_find(argv[2]);
    if (ifc == 0) { h->setHint("unknown interface, use 'radio list'"); return WRONG_PARAMS; }
+   if (radio_sweep_iface() == ifc) { h->setHint("a sweep is running on this interface, 'radio <iface> sweep stop' first"); return WRONG_PARAMS; }
 
    const char* pname = argv[3];
    if (!rprofile_exists(pname)) { h->setHint("profile not found, use 'profile list'"); return WRONG_PARAMS; }
@@ -188,8 +213,11 @@ CmdStatus_e monitor_start_cmd(void* parent, int argc, char* argv[])
    // wherever it falls, so it can follow either just <fmt> or the full
    // <minUs> <maxGapUs> <rssiGate> - the numeric params keep their normal
    // positions either way.
+   // 'pkt' (same position rules) forces packet mode, which matters for OOK:
+   // OOK otherwise defaults to direct capture.
    bool wantDirect = (argc >= 6 && !strcmp(argv[argc - 1], "direct"));
-   int numArgc = wantDirect ? argc - 1 : argc;   // numeric parsing ignores the trailing keyword
+   bool wantPkt    = (argc >= 6 && !strcmp(argv[argc - 1], "pkt"));
+   int numArgc = (wantDirect || wantPkt) ? argc - 1 : argc;   // numeric parsing ignores the trailing keyword
    if (numArgc >= 6) minUs    = atoi(argv[5]);
    if (numArgc >= 7) maxGapUs = atoi(argv[6]);
    if (numArgc >= 8) rssiGate = atoi(argv[7]);   // dBm carrier-sense gate (direct mode)
@@ -202,11 +230,17 @@ CmdStatus_e monitor_start_cmd(void* parent, int argc, char* argv[])
    mon.iface    = ifc;
    mon.fmt      = fmt;
    mon.mod      = ifc->radio->getModulation();
-   mon.direct   = (mon.mod == MOD_OOK) || wantDirect;
+   mon.direct   = (mon.mod == MOD_OOK && !wantPkt) || wantDirect;
    mon.minUs    = minUs;
    mon.maxGapUs = maxGapUs;
    mon.rssiGate = rssiGate;
    mon.count    = 0;
+   mon.pktOverflow = 0;
+   mon.triggers = 0;
+   mon.empty    = 0;
+   mon.rssiMax  = -200;
+   mon.rssiLast = -200;
+   mon.pktDropped  = 0;
    memset(mon.profile, 0, sizeof(mon.profile));
    strncpy(mon.profile, pname, sizeof(mon.profile) - 1);
 
@@ -224,11 +258,21 @@ CmdStatus_e monitor_start_cmd(void* parent, int argc, char* argv[])
       mon_cap_enabled = true;    // core1 may now capture on request
    }
    else
-      ifc->radio->setRX();   // packet-mode RX
+   {
+      // hardware packet engine (forces ccmode 1 / pktfmt 0, restores framing)
+      int rc = ifc->radio->pktRxStart();
+      if (rc != RL_PKT_OK)
+      {
+         mon.active = false;
+         STDOUT.print("monitor: packet mode not possible: "); STDOUT.println(radio_pkt_err_str(rc));
+         return CC_ERROR;
+      }
+   }
 
    STDOUT.print("monitor started on "); STDOUT.print(ifc->name);
    STDOUT.print(" freq="); STDOUT.print(ifc->radio->getFreq());
    STDOUT.print("KHz mod="); STDOUT.print(RadioDev::modulation(mon.mod));
+   STDOUT.print(mon.direct ? " direct" : " pkt");
    STDOUT.print(" fmt="); STDOUT.print(fmt == MON_FMT_JSON ? "json" : "hex");
    STDOUT.println(" (type 'monitor stop' to end)");
    return OK;
@@ -254,17 +298,27 @@ CmdStatus_e monitor_status_cmd(void* parent, int argc, char* argv[])
    STDOUT.print(" mod="); STDOUT.print(RadioDev::modulation(mon.mod));
    STDOUT.print(" direct="); STDOUT.print(mon.direct ? 1 : 0);
    STDOUT.print(" fmt="); STDOUT.print(mon.fmt == MON_FMT_JSON ? "json" : "hex");
-   STDOUT.print(" captures="); STDOUT.println(mon.count);
-   return OK;
-}
-//------------------------------------------------------------------------------------------------------------------
-static void monitor_print_hexbytes(uint8_t* buf, int len)
-{
-   for (int i = 0; i < len; i++)
+   STDOUT.print(" captures="); STDOUT.print(mon.count);
+   if (!mon.direct)
    {
-      if (buf[i] < 0x10) STDOUT.print("0");
-      STDOUT.print(buf[i], HEX);
+      STDOUT.print(" overflows="); STDOUT.print(mon.pktOverflow);
+      STDOUT.print(" dropped="); STDOUT.print(mon.pktDropped);
    }
+   else
+   {
+      STDOUT.print(" gate="); STDOUT.print(mon.rssiGate);
+      STDOUT.print(" minUs="); STDOUT.print(mon.minUs);
+      STDOUT.print(" maxGapUs="); STDOUT.print(mon.maxGapUs);
+      STDOUT.print(" triggers="); STDOUT.print(mon.triggers);
+      STDOUT.print(" empty="); STDOUT.print(mon.empty);
+      STDOUT.print(" rssi_max="); STDOUT.print(mon.rssiMax);
+      STDOUT.print(" rssi_last="); STDOUT.print(mon.rssiLast);
+      STDOUT.print(" core1_loops="); STDOUT.print(mon_core1_loops);
+      STDOUT.print(" cap_started="); STDOUT.print(mon_cap_started);
+      STDOUT.print(" cap_finished="); STDOUT.print(mon_cap_finished);
+   }
+   STDOUT.println();
+   return OK;
 }
 //------------------------------------------------------------------------------------------------------------------
 static void monitor_print_hex16(uint16_t v)
@@ -315,38 +369,6 @@ static void monitor_emit_pulses(RadioDev* r, uint16_t* pulses, int n)
    mon.count++;
 }
 //------------------------------------------------------------------------------------------------------------------
-// FSK/GFSK/4-FSK/MSK: dump the raw RX-FIFO bytes.
-static void monitor_emit_pkt(RadioDev* r, uint8_t* buf, int len)
-{
-   uint32_t ts = millis();
-   int rssi = r->getRSSI();
-   int lqi  = r->getLQI();
-   bool crc = r->crcOk();
-
-   if (mon.fmt == MON_FMT_JSON)
-   {
-      STDOUT.print("{ \"iface\":\""); STDOUT.print(mon.iface->name);
-      STDOUT.print("\", \"ts\":"); STDOUT.print(ts);
-      STDOUT.print(", \"mod\":\""); STDOUT.print(RadioDev::modulation(mon.mod));
-      STDOUT.print("\", \"rssi\":"); STDOUT.print(rssi);
-      STDOUT.print(", \"lqi\":"); STDOUT.print(lqi);
-      STDOUT.print(", \"crc\":"); STDOUT.print(crc ? "true" : "false");
-      STDOUT.print(", \"len\":"); STDOUT.print(len);
-      STDOUT.print(", \"hex\":\""); monitor_print_hexbytes(buf, len); STDOUT.println("\" }");
-   }
-   else
-   {
-      STDOUT.print(mon.iface->name); STDOUT.print(" ts="); STDOUT.print(ts);
-      STDOUT.print(" "); STDOUT.print(RadioDev::modulation(mon.mod));
-      STDOUT.print(" rssi="); STDOUT.print(rssi); STDOUT.print(" lqi="); STDOUT.print(lqi);
-      STDOUT.print(" crc="); STDOUT.print(crc ? 1 : 0);
-      STDOUT.print(" len="); STDOUT.print(len); STDOUT.print(" ");
-      monitor_print_hexbytes(buf, len);
-      STDOUT.println();
-   }
-   mon.count++;
-}
-//------------------------------------------------------------------------------------------------------------------
 // Called every loop() iteration. Does at most one capture/read, then returns so
 // the CLI can run. Safe to call when inactive.
 void monitor_poll(void)
@@ -367,6 +389,7 @@ void monitor_poll(void)
          int n = mon_cap_count;
          mon_cap_done = false;
          lastCapMs = millis();
+         if (n == 0) mon.empty++;
          if (n > 0)   // report every capture made; n==0 means grab() timed out before any edge arrived
             monitor_emit_pulses(r, radio_pulses_get_pulses(), n);   // emit the WHOLE frame (no truncation)
          return;
@@ -376,8 +399,11 @@ void monitor_poll(void)
       if (!mon_cap_request)
       {
          int rssi = r->getRSSI();
+         mon.rssiLast = rssi;
+         if (rssi > mon.rssiMax) mon.rssiMax = rssi;
          if (rssi >= mon.rssiGate && (millis() - lastCapMs) >= 300)
          {
+            mon.triggers++;
             mon_cap_rssi    = rssi;   // latch: see mon_cap_rssi comment above
             mon_cap_request = true;   // core1 picks this up and captures
          }
@@ -385,17 +411,33 @@ void monitor_poll(void)
    }
    else
    {
-      // packet mode: poll the RX done flag, read the FIFO
-      if (r->rxAvailable())
+      // packet mode: drain the RX FIFO (non-blocking), emit complete packets
+      static rl_pkt_t pkt;
+      int pr = r->pktRxPoll(&pkt);
+      if (pr == RL_PKT_RX_PACKET)
       {
-         uint8_t buf[CC_PACKET_BUFFER_LEN];
-         memset(buf, 0, sizeof(buf));
-         int len = r->receive(buf);
-         if (len > 0 && len <= CC_PACKET_BUFFER_LEN)
-            monitor_emit_pkt(r, buf, len);
+         radio_pkt_print(mon.iface->name, mon.mod, &pkt, mon.fmt == MON_FMT_JSON);
+         mon.count++;
       }
+      else if (pr == RL_PKT_RX_OVERFLOW) mon.pktOverflow++;
+      else if (pr == RL_PKT_RX_DROPPED)  mon.pktDropped++;
    }
 }
 //------------------------------------------------------------------------------------------------------------------
 bool monitor_active(void) { return mon.active; }
+//------------------------------------------------------------------------------------------------------------------
+// 0 = 'ifc' is not being monitored, 1 = packet-mode monitor, 2 = direct-mode monitor
+int monitor_iface_mode(radio_iface_t* ifc)
+{
+   if (!mon.active || mon.iface != ifc) return 0;
+   return mon.direct ? 2 : 1;
+}
+//------------------------------------------------------------------------------------------------------------------
+// After a packet TX on the monitored interface (which leaves the chip idle),
+// put the packet-mode monitor back into RX.
+void monitor_pkt_rearm(void)
+{
+   if (!mon.active || mon.direct || mon.iface == 0) return;
+   if (mon.iface->radio->pktRxStart() != RL_PKT_OK) mon.active = false;
+}
 //------------------------------------------------------------------------------------------------------------------
